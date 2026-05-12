@@ -78,5 +78,6 @@ pub fn scenario_name(scenario: Scenario) -> &'static str {
         Scenario::LeaderCensor => "leader-censor",
         Scenario::LatencySweep => "latency-sweep",
         Scenario::DuplicateSubmissions => "duplicate-submissions",
+        Scenario::Equivocation => "equivocation",
     }
 }

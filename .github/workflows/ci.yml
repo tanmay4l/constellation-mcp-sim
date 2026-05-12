@@ -16,5 +16,6 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo test
       - run: cargo run -- check --scenario baseline --trials 10 --seed 7
+      - run: cargo run -- check --scenario equivocation --trials 10 --seed 7
       - run: cargo run -- check --scenario leader-censor --trials 10 --seed 7 || test "$?" = "1"
       - run: cargo run -- sweep --trials 5 --quorum 32,64 --max-latency-ms 25,60

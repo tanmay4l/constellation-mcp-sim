@@ -9,6 +9,7 @@ pub type TransactionId = u32;
 pub struct Config {
     pub proposers: u16,
     pub attesters: u16,
+    pub block_validity_threshold: u16,
     pub quorum: u16,
     pub erasure_threshold: u16,
     pub attestation_window_ms: u16,
@@ -27,6 +28,9 @@ impl Config {
         }
         if self.quorum == 0 || self.quorum > self.attesters {
             return Err("quorum must be in 1..=attesters".to_owned());
+        }
+        if self.block_validity_threshold == 0 || self.block_validity_threshold > self.attesters {
+            return Err("block_validity_threshold must be in 1..=attesters".to_owned());
         }
         if self.erasure_threshold == 0 || self.erasure_threshold > self.attesters {
             return Err("erasure_threshold must be in 1..=attesters".to_owned());
@@ -54,6 +58,7 @@ pub struct Transaction {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pslice {
     pub proposer: ProposerId,
+    pub block_id: u16,
     pub tx_ids: Vec<TransactionId>,
     pub base_arrival_ms: u16,
     pub attester_latencies_ms: Vec<u16>,
@@ -74,6 +79,7 @@ pub struct EligibleTx {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Batch {
     pub included: Vec<TransactionId>,
+    pub carried: Vec<TransactionId>,
     pub used_compute_units: u64,
 }
 
@@ -90,6 +96,7 @@ pub enum ViolationKind {
     EligibleTxExcluded,
     LowerBidIncludedBeforeHigherBid,
     DuplicateExecuted,
+    InvalidBlockAttestation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,8 +135,12 @@ pub fn eligible_transactions(
     let mut attestations_by_tx: BTreeMap<TransactionId, u16> = BTreeMap::new();
     let mut recovered_by_tx: BTreeMap<TransactionId, u16> = BTreeMap::new();
     let mut proposers_by_tx: BTreeMap<TransactionId, BTreeSet<ProposerId>> = BTreeMap::new();
+    let equivocated = equivocated_proposers(pslices);
 
     for pslice in pslices {
+        if equivocated.contains(&pslice.proposer) {
+            continue;
+        }
         let observation = observe_pslice(config, pslice);
         if observation.attestations < config.quorum
             || observation.recovered_pshreds < config.erasure_threshold
@@ -180,8 +191,17 @@ pub fn eligible_transactions(
     eligible
 }
 
+pub fn block_is_valid(config: &Config, pslices: &[Pslice]) -> bool {
+    let attesters = pslices
+        .iter()
+        .flat_map(|pslice| observed_attesters(config, pslice))
+        .collect::<BTreeSet<_>>();
+    attesters.len() as u16 >= config.block_validity_threshold
+}
+
 pub fn honest_merge(config: &Config, eligible: &[EligibleTx]) -> Batch {
     let mut included = Vec::new();
+    let mut carried = Vec::new();
     let mut used_compute_units = 0u64;
     for tx in eligible {
         let Some(next_compute) = used_compute_units.checked_add(tx.compute_units) else {
@@ -190,10 +210,13 @@ pub fn honest_merge(config: &Config, eligible: &[EligibleTx]) -> Batch {
         if next_compute <= config.compute_limit {
             included.push(tx.tx_id);
             used_compute_units = next_compute;
+        } else {
+            carried.push(tx.tx_id);
         }
     }
     Batch {
         included,
+        carried,
         used_compute_units,
     }
 }
@@ -215,11 +238,25 @@ pub fn censor_one(eligible: &[EligibleTx], honest: &Batch) -> Batch {
         .sum();
     Batch {
         included,
+        carried: honest.carried.clone(),
         used_compute_units,
     }
 }
 
-pub fn check_batch(config: &Config, eligible: &[EligibleTx], batch: &Batch) -> Vec<Violation> {
+pub fn check_batch(
+    config: &Config,
+    pslices: &[Pslice],
+    eligible: &[EligibleTx],
+    batch: &Batch,
+) -> Vec<Violation> {
+    if !block_is_valid(config, pslices) {
+        return vec![Violation {
+            kind: ViolationKind::InvalidBlockAttestation,
+            tx_id: 0,
+            detail: "cycle has too few distinct attesters to be valid".to_owned(),
+        }];
+    }
+
     let included = batch.included.iter().copied().collect::<BTreeSet<_>>();
     let honest = honest_merge(config, eligible);
     let honest_included = honest.included.iter().copied().collect::<BTreeSet<_>>();
@@ -247,6 +284,38 @@ pub fn check_batch(config: &Config, eligible: &[EligibleTx], batch: &Batch) -> V
     violations
 }
 
+fn observed_attesters(config: &Config, pslice: &Pslice) -> Vec<u16> {
+    pslice
+        .attester_latencies_ms
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, latency)| {
+            let arrival = i32::from(pslice.base_arrival_ms)
+                + i32::from(*latency)
+                + i32::from(pslice.clock_skew_ms);
+            if arrival >= 0 && arrival < i32::from(config.attestation_window_ms) {
+                Some(idx as u16)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn equivocated_proposers(pslices: &[Pslice]) -> BTreeSet<ProposerId> {
+    let mut block_ids_by_proposer: BTreeMap<ProposerId, BTreeSet<u16>> = BTreeMap::new();
+    for pslice in pslices {
+        block_ids_by_proposer
+            .entry(pslice.proposer)
+            .or_default()
+            .insert(pslice.block_id);
+    }
+    block_ids_by_proposer
+        .into_iter()
+        .filter_map(|(proposer, block_ids)| (block_ids.len() > 1).then_some(proposer))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -258,6 +327,7 @@ mod tests {
         Config {
             proposers: 2,
             attesters: 10,
+            block_validity_threshold: 6,
             quorum: 5,
             erasure_threshold: 5,
             attestation_window_ms: 50,
@@ -277,6 +347,7 @@ mod tests {
         };
         let pslice = Pslice {
             proposer: 0,
+            block_id: 1,
             tx_ids: vec![1],
             base_arrival_ms: 45,
             attester_latencies_ms: vec![0, 4, 6],
@@ -297,6 +368,7 @@ mod tests {
         let pslices = vec![
             Pslice {
                 proposer: 0,
+                block_id: 1,
                 tx_ids: vec![1],
                 base_arrival_ms: 1,
                 attester_latencies_ms: vec![0; 10],
@@ -304,6 +376,7 @@ mod tests {
             },
             Pslice {
                 proposer: 1,
+                block_id: 1,
                 tx_ids: vec![1],
                 base_arrival_ms: 1,
                 attester_latencies_ms: vec![0; 10],
@@ -340,6 +413,7 @@ mod tests {
         ];
         let pslices = vec![Pslice {
             proposer: 0,
+            block_id: 1,
             tx_ids: vec![1, 2, 3],
             base_arrival_ms: 1,
             attester_latencies_ms: vec![0; 10],
@@ -349,6 +423,7 @@ mod tests {
         let batch = honest_merge(&cfg, &eligible);
 
         assert_eq!(batch.included, vec![2, 1]);
+        assert_eq!(batch.carried, vec![3]);
     }
 
     #[test]
@@ -361,6 +436,7 @@ mod tests {
         }];
         let pslices = vec![Pslice {
             proposer: 0,
+            block_id: 1,
             tx_ids: vec![1],
             base_arrival_ms: 1,
             attester_latencies_ms: vec![0; 10],
@@ -369,13 +445,70 @@ mod tests {
         let eligible = eligible_transactions(&cfg, &txs, &pslices);
         let violations = check_batch(
             &cfg,
+            &pslices,
             &eligible,
             &Batch {
                 included: Vec::new(),
+                carried: Vec::new(),
                 used_compute_units: 0,
             },
         );
 
         assert_eq!(violations[0].kind, ViolationKind::EligibleTxExcluded);
+    }
+
+    #[test]
+    fn equivocated_proposer_is_dropped() {
+        let cfg = config();
+        let txs = vec![Transaction {
+            id: 1,
+            bid_microlamports_per_cu: 10,
+            compute_units: 100,
+        }];
+        let pslices = vec![
+            Pslice {
+                proposer: 0,
+                block_id: 1,
+                tx_ids: vec![1],
+                base_arrival_ms: 1,
+                attester_latencies_ms: vec![0; 10],
+                clock_skew_ms: 0,
+            },
+            Pslice {
+                proposer: 0,
+                block_id: 2,
+                tx_ids: vec![1],
+                base_arrival_ms: 1,
+                attester_latencies_ms: vec![0; 10],
+                clock_skew_ms: 0,
+            },
+        ];
+
+        assert!(eligible_transactions(&cfg, &txs, &pslices).is_empty());
+    }
+
+    #[test]
+    fn invalid_block_attestation_is_reported() {
+        let cfg = Config {
+            block_validity_threshold: 9,
+            ..config()
+        };
+        let txs = vec![Transaction {
+            id: 1,
+            bid_microlamports_per_cu: 10,
+            compute_units: 100,
+        }];
+        let pslices = vec![Pslice {
+            proposer: 0,
+            block_id: 1,
+            tx_ids: vec![1],
+            base_arrival_ms: 1,
+            attester_latencies_ms: vec![0, 0, 0, 50, 50, 50, 50, 50, 50, 50],
+            clock_skew_ms: 0,
+        }];
+        let eligible = eligible_transactions(&cfg, &txs, &pslices);
+        let violations = check_batch(&cfg, &pslices, &eligible, &honest_merge(&cfg, &eligible));
+
+        assert_eq!(violations[0].kind, ViolationKind::InvalidBlockAttestation);
     }
 }

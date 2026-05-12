@@ -17,6 +17,7 @@ pub fn run(args: &CheckArgs) -> Result<ScenarioReport, String> {
         proposers: args.proposers,
         attesters: args.attesters,
         quorum: args.quorum,
+        block_validity_threshold: args.block_validity_threshold,
         erasure_threshold: args.erasure_threshold,
         attestation_window_ms: args.attestation_window_ms,
         clock_skew_ms: args.clock_skew_ms,
@@ -50,7 +51,7 @@ fn run_scenario(
             Scenario::LeaderCensor => censor_one(&eligible, &honest),
             _ => honest,
         };
-        let violations = check_batch(&config, &eligible, &batch);
+        let violations = check_batch(&config, &state.pslices, &eligible, &batch);
 
         if !violations.is_empty() {
             trials_with_violations += 1;
@@ -106,6 +107,7 @@ pub fn sweep(args: &SweepArgs) -> Result<SweepReport, String> {
             let config = Config {
                 proposers: args.proposers,
                 attesters: args.attesters,
+                block_validity_threshold: (u32::from(args.attesters) * 3 / 5) as u16,
                 quorum: *quorum,
                 erasure_threshold: *quorum,
                 attestation_window_ms: 50,
@@ -167,6 +169,7 @@ fn generate_trial(
     let mut pslices = (0..config.proposers)
         .map(|proposer| Pslice {
             proposer,
+            block_id: block_id_for(scenario, proposer),
             tx_ids: Vec::new(),
             base_arrival_ms: arrival_for(scenario, proposer, max_latency_ms, rng),
             attester_latencies_ms: attester_latencies(
@@ -191,10 +194,22 @@ fn generate_trial(
         }
     }
 
+    if scenario == Scenario::Equivocation
+        && let Some(original) = pslices.iter().find(|pslice| pslice.proposer == 0).cloned()
+    {
+        let mut equivocation = original;
+        equivocation.block_id = 2;
+        pslices.push(equivocation);
+    }
+
     TrialState {
         transactions,
         pslices,
     }
+}
+
+fn block_id_for(_scenario: Scenario, _proposer: u16) -> u16 {
+    1
 }
 
 fn arrival_for(

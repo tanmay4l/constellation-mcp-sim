@@ -43,6 +43,10 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 64)]
     pub quorum: u16,
 
+    /// Attester threshold required for the whole cycle to be valid.
+    #[arg(long, default_value_t = 154)]
+    pub block_validity_threshold: u16,
+
     /// Pshreds required to reconstruct a pslice.
     #[arg(long, default_value_t = 64)]
     pub erasure_threshold: u16,
@@ -74,6 +78,7 @@ pub enum Scenario {
     LeaderCensor,
     LatencySweep,
     DuplicateSubmissions,
+    Equivocation,
 }
 
 #[derive(Debug, Args, Clone)]
