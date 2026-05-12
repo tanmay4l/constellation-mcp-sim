@@ -22,8 +22,6 @@ Checks:
 - duplicate submissions execute once while counting proposer inclusion work
 - parameter sweeps show how quorum and latency affect eligibility
 
-See `ASSUMPTIONS.md` for model scope and simplifications.
-
 ```bash
 cargo fmt --check
 cargo clippy -- -D warnings
