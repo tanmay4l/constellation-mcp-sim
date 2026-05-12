@@ -13,6 +13,8 @@ pub struct Cli {
 pub enum Command {
     /// Check Constellation-style inclusion properties.
     Check(CheckArgs),
+    /// Check a real executed transaction stream with SIMD-0322 DTAA.
+    SerialCheck(SerialCheckArgs),
     /// Sweep quorum and latency parameters.
     Sweep(SweepArgs),
 }
@@ -79,6 +81,29 @@ pub enum Scenario {
     LatencySweep,
     DuplicateSubmissions,
     Equivocation,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct SerialCheckArgs {
+    /// JSON file containing an array of executed transactions.
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Number of standard execution tracks.
+    #[arg(long, default_value_t = 4)]
+    pub standard_tracks: usize,
+
+    /// Number of vote execution tracks.
+    #[arg(long, default_value_t = 1)]
+    pub vote_tracks: usize,
+
+    /// Maximum standard-track makespan in compute units.
+    #[arg(long, default_value_t = 25_000_000)]
+    pub serial_limit: u64,
+
+    /// Write JSON schedule to this path.
+    #[arg(long)]
+    pub json: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Clone)]
