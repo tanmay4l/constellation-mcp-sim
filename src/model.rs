@@ -10,6 +10,9 @@ pub struct Config {
     pub proposers: u16,
     pub attesters: u16,
     pub quorum: u16,
+    pub erasure_threshold: u16,
+    pub attestation_window_ms: u16,
+    pub clock_skew_ms: i16,
     pub compute_limit: u64,
     pub transactions: u16,
 }
@@ -24,6 +27,12 @@ impl Config {
         }
         if self.quorum == 0 || self.quorum > self.attesters {
             return Err("quorum must be in 1..=attesters".to_owned());
+        }
+        if self.erasure_threshold == 0 || self.erasure_threshold > self.attesters {
+            return Err("erasure_threshold must be in 1..=attesters".to_owned());
+        }
+        if self.attestation_window_ms == 0 {
+            return Err("attestation_window_ms must be greater than zero".to_owned());
         }
         if self.compute_limit == 0 {
             return Err("compute_limit must be greater than zero".to_owned());
@@ -46,7 +55,9 @@ pub struct Transaction {
 pub struct Pslice {
     pub proposer: ProposerId,
     pub tx_ids: Vec<TransactionId>,
-    pub arrival_ms: u16,
+    pub base_arrival_ms: u16,
+    pub attester_latencies_ms: Vec<u16>,
+    pub clock_skew_ms: i16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,7 +66,9 @@ pub struct EligibleTx {
     pub bid_microlamports_per_cu: u64,
     pub compute_units: u64,
     pub attestations: u16,
+    pub recovered_pshreds: u16,
     pub proposer_count: u16,
+    pub proposers: Vec<ProposerId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,37 +92,55 @@ pub enum ViolationKind {
     DuplicateExecuted,
 }
 
-pub fn attestations(attesters: u16, arrival_ms: u16, attestation_window_ms: u16) -> u16 {
-    if arrival_ms >= attestation_window_ms {
-        return 0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observation {
+    pub attestations: u16,
+    pub recovered_pshreds: u16,
+}
+
+pub fn observe_pslice(config: &Config, pslice: &Pslice) -> Observation {
+    let mut attestations = 0u16;
+    let mut recovered_pshreds = 0u16;
+    for latency in &pslice.attester_latencies_ms {
+        let arrival = i32::from(pslice.base_arrival_ms)
+            + i32::from(*latency)
+            + i32::from(pslice.clock_skew_ms);
+        if arrival >= 0 && arrival < i32::from(config.attestation_window_ms) {
+            attestations += 1;
+            recovered_pshreds += 1;
+        }
     }
-    let remaining = u32::from(attestation_window_ms - arrival_ms);
-    let window = u32::from(attestation_window_ms);
-    let observed = (u32::from(attesters) * remaining) / window;
-    observed.min(u32::from(attesters)) as u16
+    Observation {
+        attestations,
+        recovered_pshreds,
+    }
 }
 
 pub fn eligible_transactions(
     config: &Config,
     txs: &[Transaction],
     pslices: &[Pslice],
-    attestation_window_ms: u16,
 ) -> Vec<EligibleTx> {
     let tx_by_id = txs
         .iter()
         .map(|tx| (tx.id, tx))
         .collect::<BTreeMap<TransactionId, &Transaction>>();
     let mut attestations_by_tx: BTreeMap<TransactionId, u16> = BTreeMap::new();
+    let mut recovered_by_tx: BTreeMap<TransactionId, u16> = BTreeMap::new();
     let mut proposers_by_tx: BTreeMap<TransactionId, BTreeSet<ProposerId>> = BTreeMap::new();
 
     for pslice in pslices {
-        let count = attestations(config.attesters, pslice.arrival_ms, attestation_window_ms);
-        if count < config.quorum {
+        let observation = observe_pslice(config, pslice);
+        if observation.attestations < config.quorum
+            || observation.recovered_pshreds < config.erasure_threshold
+        {
             continue;
         }
         for tx_id in &pslice.tx_ids {
             let current = attestations_by_tx.entry(*tx_id).or_default();
-            *current = (*current).max(count);
+            *current = (*current).max(observation.attestations);
+            let recovered = recovered_by_tx.entry(*tx_id).or_default();
+            *recovered = (*recovered).max(observation.recovered_pshreds);
             proposers_by_tx
                 .entry(*tx_id)
                 .or_default()
@@ -124,12 +155,18 @@ pub fn eligible_transactions(
             let proposer_count = proposers_by_tx
                 .get(&tx_id)
                 .map_or(0, |proposers| proposers.len() as u16);
+            let proposers = proposers_by_tx
+                .get(&tx_id)
+                .map(|proposers| proposers.iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
             Some(EligibleTx {
                 tx_id,
                 bid_microlamports_per_cu: tx.bid_microlamports_per_cu,
                 compute_units: tx.compute_units,
                 attestations,
+                recovered_pshreds: recovered_by_tx.get(&tx_id).copied().unwrap_or_default(),
                 proposer_count,
+                proposers,
             })
         })
         .collect::<Vec<_>>();
@@ -213,8 +250,8 @@ pub fn check_batch(config: &Config, eligible: &[EligibleTx], batch: &Batch) -> V
 #[cfg(test)]
 mod tests {
     use super::{
-        Batch, Config, Pslice, Transaction, ViolationKind, attestations, check_batch,
-        eligible_transactions, honest_merge,
+        Batch, Config, Pslice, Transaction, ViolationKind, check_batch, eligible_transactions,
+        honest_merge, observe_pslice,
     };
 
     fn config() -> Config {
@@ -222,6 +259,9 @@ mod tests {
             proposers: 2,
             attesters: 10,
             quorum: 5,
+            erasure_threshold: 5,
+            attestation_window_ms: 50,
+            clock_skew_ms: 0,
             compute_limit: 300,
             transactions: 3,
         }
@@ -229,9 +269,22 @@ mod tests {
 
     #[test]
     fn late_arrival_loses_attestations() {
-        assert_eq!(attestations(100, 0, 50), 100);
-        assert_eq!(attestations(100, 25, 50), 50);
-        assert_eq!(attestations(100, 50, 50), 0);
+        let cfg = Config {
+            attesters: 3,
+            quorum: 2,
+            erasure_threshold: 2,
+            ..config()
+        };
+        let pslice = Pslice {
+            proposer: 0,
+            tx_ids: vec![1],
+            base_arrival_ms: 45,
+            attester_latencies_ms: vec![0, 4, 6],
+            clock_skew_ms: 0,
+        };
+        let observed = observe_pslice(&cfg, &pslice);
+        assert_eq!(observed.attestations, 2);
+        assert_eq!(observed.recovered_pshreds, 2);
     }
 
     #[test]
@@ -245,19 +298,24 @@ mod tests {
             Pslice {
                 proposer: 0,
                 tx_ids: vec![1],
-                arrival_ms: 1,
+                base_arrival_ms: 1,
+                attester_latencies_ms: vec![0; 10],
+                clock_skew_ms: 0,
             },
             Pslice {
                 proposer: 1,
                 tx_ids: vec![1],
-                arrival_ms: 1,
+                base_arrival_ms: 1,
+                attester_latencies_ms: vec![0; 10],
+                clock_skew_ms: 0,
             },
         ];
 
-        let eligible = eligible_transactions(&config(), &txs, &pslices, 50);
+        let eligible = eligible_transactions(&config(), &txs, &pslices);
 
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].proposer_count, 2);
+        assert_eq!(eligible[0].proposers, vec![0, 1]);
     }
 
     #[test]
@@ -283,9 +341,11 @@ mod tests {
         let pslices = vec![Pslice {
             proposer: 0,
             tx_ids: vec![1, 2, 3],
-            arrival_ms: 1,
+            base_arrival_ms: 1,
+            attester_latencies_ms: vec![0; 10],
+            clock_skew_ms: 0,
         }];
-        let eligible = eligible_transactions(&cfg, &txs, &pslices, 50);
+        let eligible = eligible_transactions(&cfg, &txs, &pslices);
         let batch = honest_merge(&cfg, &eligible);
 
         assert_eq!(batch.included, vec![2, 1]);
@@ -302,9 +362,11 @@ mod tests {
         let pslices = vec![Pslice {
             proposer: 0,
             tx_ids: vec![1],
-            arrival_ms: 1,
+            base_arrival_ms: 1,
+            attester_latencies_ms: vec![0; 10],
+            clock_skew_ms: 0,
         }];
-        let eligible = eligible_transactions(&cfg, &txs, &pslices, 50);
+        let eligible = eligible_transactions(&cfg, &txs, &pslices);
         let violations = check_batch(
             &cfg,
             &eligible,

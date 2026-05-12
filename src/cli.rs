@@ -13,6 +13,8 @@ pub struct Cli {
 pub enum Command {
     /// Check Constellation-style inclusion properties.
     Check(CheckArgs),
+    /// Sweep quorum and latency parameters.
+    Sweep(SweepArgs),
 }
 
 #[derive(Debug, Args, Clone)]
@@ -41,6 +43,18 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 64)]
     pub quorum: u16,
 
+    /// Pshreds required to reconstruct a pslice.
+    #[arg(long, default_value_t = 64)]
+    pub erasure_threshold: u16,
+
+    /// End of the attestation window in milliseconds.
+    #[arg(long, default_value_t = 50)]
+    pub attestation_window_ms: u16,
+
+    /// Proposer clock skew in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    pub clock_skew_ms: i16,
+
     /// Batch compute limit for the merge rule.
     #[arg(long, default_value_t = 1_400_000)]
     pub compute_limit: u64,
@@ -60,4 +74,43 @@ pub enum Scenario {
     LeaderCensor,
     LatencySweep,
     DuplicateSubmissions,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct SweepArgs {
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
+    /// Trials per parameter point.
+    #[arg(long, default_value_t = 100)]
+    pub trials: u32,
+
+    /// Number of concurrent proposers.
+    #[arg(long, default_value_t = 16)]
+    pub proposers: u16,
+
+    /// Number of active attesters.
+    #[arg(long, default_value_t = 256)]
+    pub attesters: u16,
+
+    /// Batch compute limit for the merge rule.
+    #[arg(long, default_value_t = 1_400_000)]
+    pub compute_limit: u64,
+
+    /// Transactions generated per trial.
+    #[arg(long, default_value_t = 64)]
+    pub transactions: u16,
+
+    /// Quorum values to test.
+    #[arg(long, value_delimiter = ',', default_value = "32,64,96,128")]
+    pub quorum: Vec<u16>,
+
+    /// Maximum delayed proposer latency values to test.
+    #[arg(long, value_delimiter = ',', default_value = "25,40,50,60")]
+    pub max_latency_ms: Vec<u16>,
+
+    /// Write JSON report to this path.
+    #[arg(long)]
+    pub json: Option<PathBuf>,
 }

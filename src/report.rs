@@ -24,11 +24,38 @@ pub struct ScenarioReport {
     pub first_trace: Option<Trace>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Trace {
     pub trial: u32,
     pub detail: String,
     pub tx_ids: Vec<u32>,
+    pub eligible_transactions: Vec<TraceTx>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TraceTx {
+    pub tx_id: u32,
+    pub bid_microlamports_per_cu: u64,
+    pub compute_units: u64,
+    pub attestations: u16,
+    pub recovered_pshreds: u16,
+    pub proposers: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SweepReport {
+    pub seed: u64,
+    pub trials_per_point: u32,
+    pub points: Vec<SweepPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SweepPoint {
+    pub quorum: u16,
+    pub max_latency_ms: u16,
+    pub average_eligible_transactions: f64,
+    pub average_included_transactions: f64,
+    pub trials_with_violations: u32,
 }
 
 impl ScenarioReport {

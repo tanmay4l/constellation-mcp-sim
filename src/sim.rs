@@ -2,44 +2,51 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::{
-    cli::{CheckArgs, Scenario},
+    cli::{CheckArgs, Scenario, SweepArgs},
     model::{
         Batch, Config, Pslice, Transaction, censor_one, check_batch, eligible_transactions,
         honest_merge,
     },
-    report::{ScenarioReport, Trace, TrialSummary, scenario_name},
+    report::{
+        ScenarioReport, SweepPoint, SweepReport, Trace, TraceTx, TrialSummary, scenario_name,
+    },
 };
-
-const ATTESTATION_WINDOW_MS: u16 = 50;
 
 pub fn run(args: &CheckArgs) -> Result<ScenarioReport, String> {
     let config = Config {
         proposers: args.proposers,
         attesters: args.attesters,
         quorum: args.quorum,
+        erasure_threshold: args.erasure_threshold,
+        attestation_window_ms: args.attestation_window_ms,
+        clock_skew_ms: args.clock_skew_ms,
         compute_limit: args.compute_limit,
         transactions: args.transactions,
     };
-    config.validate()?;
+    run_scenario(config, args.scenario, args.seed, args.trials, None)
+}
 
-    let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
-    let mut summaries = Vec::with_capacity(args.trials as usize);
+fn run_scenario(
+    config: Config,
+    scenario: Scenario,
+    seed: u64,
+    trials: u32,
+    max_latency_ms: Option<u16>,
+) -> Result<ScenarioReport, String> {
+    config.validate()?;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut summaries = Vec::with_capacity(trials as usize);
     let mut total_violations = 0u32;
     let mut trials_with_violations = 0u32;
     let mut total_eligible_transactions = 0usize;
     let mut total_included_transactions = 0usize;
     let mut first_trace = None;
 
-    for trial in 0..args.trials {
-        let state = generate_trial(&config, args.scenario, trial, &mut rng);
-        let eligible = eligible_transactions(
-            &config,
-            &state.transactions,
-            &state.pslices,
-            ATTESTATION_WINDOW_MS,
-        );
+    for trial in 0..trials {
+        let state = generate_trial(&config, scenario, trial, max_latency_ms, &mut rng);
+        let eligible = eligible_transactions(&config, &state.transactions, &state.pslices);
         let honest = honest_merge(&config, &eligible);
-        let batch = match args.scenario {
+        let batch = match scenario {
             Scenario::LeaderCensor => censor_one(&eligible, &honest),
             _ => honest,
         };
@@ -52,6 +59,18 @@ pub fn run(args: &CheckArgs) -> Result<ScenarioReport, String> {
                     trial,
                     detail: violations[0].detail.clone(),
                     tx_ids: violations.iter().map(|violation| violation.tx_id).collect(),
+                    eligible_transactions: eligible
+                        .iter()
+                        .take(16)
+                        .map(|tx| TraceTx {
+                            tx_id: tx.tx_id,
+                            bid_microlamports_per_cu: tx.bid_microlamports_per_cu,
+                            compute_units: tx.compute_units,
+                            attestations: tx.attestations,
+                            recovered_pshreds: tx.recovered_pshreds,
+                            proposers: tx.proposers.clone(),
+                        })
+                        .collect(),
                 });
             }
         }
@@ -67,16 +86,53 @@ pub fn run(args: &CheckArgs) -> Result<ScenarioReport, String> {
     }
 
     Ok(ScenarioReport {
-        scenario: scenario_name(args.scenario).to_owned(),
-        seed: args.seed,
+        scenario: scenario_name(scenario).to_owned(),
+        seed,
         config,
-        trials: args.trials,
-        average_eligible_transactions: average(total_eligible_transactions, args.trials),
-        average_included_transactions: average(total_included_transactions, args.trials),
+        trials,
+        average_eligible_transactions: average(total_eligible_transactions, trials),
+        average_included_transactions: average(total_included_transactions, trials),
         trials_with_violations,
         total_violations,
         summaries,
         first_trace,
+    })
+}
+
+pub fn sweep(args: &SweepArgs) -> Result<SweepReport, String> {
+    let mut points = Vec::new();
+    for quorum in &args.quorum {
+        for max_latency_ms in &args.max_latency_ms {
+            let config = Config {
+                proposers: args.proposers,
+                attesters: args.attesters,
+                quorum: *quorum,
+                erasure_threshold: *quorum,
+                attestation_window_ms: 50,
+                clock_skew_ms: 0,
+                compute_limit: args.compute_limit,
+                transactions: args.transactions,
+            };
+            let report = run_scenario(
+                config,
+                Scenario::LatencySweep,
+                args.seed + u64::from(*quorum) + u64::from(*max_latency_ms),
+                args.trials,
+                Some(*max_latency_ms),
+            )?;
+            points.push(SweepPoint {
+                quorum: *quorum,
+                max_latency_ms: *max_latency_ms,
+                average_eligible_transactions: report.average_eligible_transactions,
+                average_included_transactions: report.average_included_transactions,
+                trials_with_violations: report.trials_with_violations,
+            });
+        }
+    }
+    Ok(SweepReport {
+        seed: args.seed,
+        trials_per_point: args.trials,
+        points,
     })
 }
 
@@ -97,6 +153,7 @@ fn generate_trial(
     config: &Config,
     scenario: Scenario,
     trial: u32,
+    max_latency_ms: Option<u16>,
     rng: &mut ChaCha8Rng,
 ) -> TrialState {
     let transactions = (0..config.transactions)
@@ -111,7 +168,15 @@ fn generate_trial(
         .map(|proposer| Pslice {
             proposer,
             tx_ids: Vec::new(),
-            arrival_ms: arrival_for(scenario, proposer, rng),
+            base_arrival_ms: arrival_for(scenario, proposer, max_latency_ms, rng),
+            attester_latencies_ms: attester_latencies(
+                config,
+                scenario,
+                proposer,
+                max_latency_ms,
+                rng,
+            ),
+            clock_skew_ms: config.clock_skew_ms,
         })
         .collect::<Vec<_>>();
 
@@ -132,12 +197,36 @@ fn generate_trial(
     }
 }
 
-fn arrival_for(scenario: Scenario, proposer: u16, rng: &mut ChaCha8Rng) -> u16 {
+fn arrival_for(
+    scenario: Scenario,
+    proposer: u16,
+    max_latency_ms: Option<u16>,
+    rng: &mut ChaCha8Rng,
+) -> u16 {
     match scenario {
-        Scenario::LatencySweep if proposer.is_multiple_of(4) => rng.random_range(35..=60),
+        Scenario::LatencySweep if proposer.is_multiple_of(4) => {
+            rng.random_range(20..=max_latency_ms.unwrap_or(60))
+        }
         Scenario::LatencySweep => rng.random_range(0..=25),
         _ => rng.random_range(0..=20),
     }
+}
+
+fn attester_latencies(
+    config: &Config,
+    scenario: Scenario,
+    proposer: u16,
+    max_latency_ms: Option<u16>,
+    rng: &mut ChaCha8Rng,
+) -> Vec<u16> {
+    let max = match scenario {
+        Scenario::LatencySweep if proposer.is_multiple_of(4) => max_latency_ms.unwrap_or(30),
+        Scenario::LatencySweep => 8,
+        _ => 4,
+    };
+    (0..config.attesters)
+        .map(|_| rng.random_range(0..=max))
+        .collect()
 }
 
 #[allow(dead_code)]
